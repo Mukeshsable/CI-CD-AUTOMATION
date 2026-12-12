@@ -1,4 +1,3 @@
-
 name: Get Runner IP
 
 on:
@@ -9,4 +8,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Show Runner Public IP
-        run: curl -s https://api.ipify.org
+        run: |
+          echo "GitHub Runner Public IP:"
+          curl -s https://api.ipify.org
+          echo ""
+
