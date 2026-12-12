@@ -14,8 +14,10 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 jobs:
+
   build-and-test:
     runs-on: ubuntu-latest
 
@@ -62,23 +64,74 @@ jobs:
     needs: build-and-push
     runs-on: ubuntu-latest
 
+    env:
+      AWS_REGION: ap-south-1
+      EC2_INSTANCE_ID: i-010c8e9d3248f7ed2
+      IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/student-management:latest
+
     steps:
-      - name: Deploy to EC2
-        uses: appleboy/ssh-action@v1.2.0
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
         with:
-          host: ${{ secrets.EC2_HOST }}
-          username: ${{ secrets.EC2_USER }}
-          key: ${{ secrets.EC2_SSH_KEY }}
-          fingerprint: SHA256:Pv4vBroS6dSTl7zIc9gHwdv/GB+aikljNvXlKF8GjMM
-          script: |
-            docker pull ${{ secrets.DOCKERHUB_USERNAME }}/student-management:latest
+          role-to-assume: arn:aws:iam::143506099430:role/GitHubActions-EC2-Deploy
+          aws-region: ap-south-1
 
-            docker stop student-management-container || true
-            docker rm student-management-container || true
+      - name: Deploy Using AWS SSM
+        run: |
+          PARAMETERS=$(jq -n --arg image "$IMAGE" '{
+            commands: [
+              "set -e",
+              ("docker pull " + $image),
+              "docker stop student-management-container || true",
+              "docker rm student-management-container || true",
+              ("docker run -d --name student-management-container --restart unless-stopped -p 8081:80 " + $image),
+              "docker ps --filter name=student-management-container"
+            ]
+          }')
 
-            docker run -d \
-              --name student-management-container \
-              --restart unless-stopped \
-              -p 8081:80 \
-              ${{ secrets.DOCKERHUB_USERNAME }}/student-management:latest
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "$EC2_INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --parameters "$PARAMETERS" \
+            --comment "GitHub Actions CI-CD Deployment" \
+            --query "Command.CommandId" \
+            --output text)
+
+          echo "SSM Command ID: $COMMAND_ID"
+
+          for i in $(seq 1 60); do
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$EC2_INSTANCE_ID" \
+              --query "Status" \
+              --output text 2>/dev/null || echo "Pending")
+
+            echo "Deployment Status: $STATUS"
+
+            if [ "$STATUS" = "Success" ]; then
+              break
+            fi
+
+            if [ "$STATUS" = "Failed" ] || \
+               [ "$STATUS" = "Cancelled" ] || \
+               [ "$STATUS" = "TimedOut" ]; then
+              break
+            fi
+
+            sleep 5
+          done
+
+          aws ssm get-command-invocation \
+            --command-id "$COMMAND_ID" \
+            --instance-id "$EC2_INSTANCE_ID" \
+            --query "{Status:Status,Output:StandardOutputContent,Error:StandardErrorContent}" \
+            --output json
+
+          if [ "$STATUS" != "Success" ]; then
+            echo "SSM Deployment Failed!"
+            exit 1
+          fi
+
+          echo "SSM Deployment Successful!"
+
 
